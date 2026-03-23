@@ -588,6 +588,7 @@ const LANGS = {
     deleteConfirm: '이 산책 기록을 삭제할까요?',
     sttNotSupported: '이 브라우저에서는 음성 인식이 지원되지 않아요. Chrome을 사용해주세요.',
     micPermission: '마이크 권한이 필요해요. 브라우저 설정에서 허용해주세요.',
+    enterThoughtHint: '무슨 생각이었나요? (간단히 적어주세요)',
   },
   ja: {
     tabWalk: '散歩', tabRecord: '記録', tabStats: '統計',
@@ -626,6 +627,7 @@ const LANGS = {
     deleteConfirm: 'この散歩記録を削除しますか？',
     sttNotSupported: 'このブラウザでは音声認識がサポートされていません。Chromeをお使いください。',
     micPermission: 'マイクの権限が必要です。ブラウザの設定で許可してください。',
+    enterThoughtHint: '何を考えていましたか？（簡単に書いてください）',
   },
   en: {
     tabWalk: 'Walk', tabRecord: 'Records', tabStats: 'Stats',
@@ -664,6 +666,7 @@ const LANGS = {
     deleteConfirm: 'Delete this walk record?',
     sttNotSupported: 'Speech recognition is not supported in this browser. Please use Chrome.',
     micPermission: 'Microphone permission is required. Please allow it in browser settings.',
+    enterThoughtHint: 'What were you thinking? (briefly)',
   }
 };
 
@@ -744,8 +747,10 @@ let currentWalk = null; // { id, date, startTime, startTs, thoughts: [] }
 let walkTimerInterval = null;
 let isRecording = false;
 let mediaRecorder = null;
+let mediaStream = null; // persist mic stream during walk
 let audioChunks = [];
 let speechRecognition = null;
+let sttRunning = false; // is STT actively listening
 let recTimerInterval = null;
 let recStartTime = 0;
 let currentSttText = '';
@@ -773,7 +778,7 @@ function switchTab(tabName) {
 }
 
 // ===== Walk Functions =====
-function startWalk() {
+async function startWalk() {
   const now = new Date();
   currentWalk = {
     id: 'walk_' + now.getTime(),
@@ -790,6 +795,17 @@ function startWalk() {
   startWalkTimer();
   acquireWakeLock();
 
+  // Acquire mic stream once for the entire walk
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch(err) {
+    console.error('Mic error:', err);
+    alert(t('micPermission'));
+  }
+
+  // Start STT once at walk start (system sound plays only here)
+  startStt();
+
   // Vibrate on start
   if (navigator.vibrate) navigator.vibrate(100);
 }
@@ -804,6 +820,15 @@ function endWalk() {
 
   // Stop recording if active
   if (isRecording) stopRecording(false);
+
+  // Stop STT (started at walk begin)
+  stopStt();
+
+  // Release mic stream
+  if (mediaStream) {
+    mediaStream.getTracks().forEach(track => track.stop());
+    mediaStream = null;
+  }
 
   // Save walk
   data.walks.unshift(currentWalk);
@@ -843,7 +868,71 @@ function updateWalkTimerDisplay() {
   document.getElementById('walk-timer').textContent = formatDuration(elapsed);
 }
 
-// ===== Recording (Call Mode) =====
+// ===== STT (runs continuously during walk) =====
+function startStt() {
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    console.log('STT not supported');
+    return;
+  }
+
+  speechRecognition = new SpeechRecognition();
+  speechRecognition.lang = LANG === 'ja' ? 'ja-JP' : LANG === 'en' ? 'en-US' : 'ko-KR';
+  speechRecognition.continuous = true;
+  speechRecognition.interimResults = true;
+
+  speechRecognition.onresult = (e) => {
+    // Only capture text while recording
+    if (!isRecording) return;
+    let final = '';
+    let interim = '';
+    for (let i = 0; i < e.results.length; i++) {
+      if (e.results[i].isFinal) {
+        final += e.results[i][0].transcript;
+      } else {
+        interim += e.results[i][0].transcript;
+      }
+    }
+    currentSttText = final;
+    interimText = interim;
+    updateSttDisplay();
+  };
+
+  speechRecognition.onerror = (e) => {
+    console.log('STT error:', e.error);
+  };
+
+  speechRecognition.onend = () => {
+    // Auto-restart if walk is still active (STT times out on silence)
+    if (currentWalk && speechRecognition) {
+      sttRunning = false;
+      // Small delay to avoid rapid restart loop
+      setTimeout(() => {
+        if (currentWalk && speechRecognition) {
+          try { speechRecognition.start(); sttRunning = true; } catch(e) {}
+        }
+      }, 300);
+    }
+  };
+
+  try {
+    speechRecognition.start();
+    sttRunning = true;
+  } catch(e) {
+    console.log('STT start failed:', e);
+  }
+}
+
+function stopStt() {
+  sttRunning = false;
+  if (speechRecognition) {
+    speechRecognition.onend = null; // prevent auto-restart
+    try { speechRecognition.stop(); } catch(e) {}
+    speechRecognition = null;
+  }
+}
+
+// ===== Recording (Call Mode) — MediaRecorder only, silent =====
 function toggleRecording() {
   if (isRecording) {
     stopRecording(true);
@@ -852,98 +941,47 @@ function toggleRecording() {
   }
 }
 
-async function startRecording() {
-  // Check STT support
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-
-    isRecording = true;
-    audioChunks = [];
-    currentSttText = '';
-    interimText = '';
-    recStartTime = Date.now();
-
-    // UI update
-    const btnCall = document.getElementById('btn-call');
-    btnCall.classList.add('recording');
-    btnCall.textContent = '⏹';
-    document.getElementById('call-hint').textContent = t('callHintRecording');
-    document.getElementById('recording-overlay').classList.add('active');
-    document.getElementById('stt-live').textContent = '';
-
-    // Vibrate start
-    if (navigator.vibrate) navigator.vibrate(100);
-
-    // Start MediaRecorder
-    mediaRecorder = new MediaRecorder(stream, { mimeType: getSupportedMimeType() });
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) audioChunks.push(e.data);
-    };
-    mediaRecorder.start();
-
-    // Start recording timer
-    recTimerInterval = setInterval(() => {
-      const elapsed = Math.floor((Date.now() - recStartTime) / 1000);
-      const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
-      const s = String(elapsed % 60).padStart(2, '0');
-      document.getElementById('rec-time').textContent = `${m}:${s}`;
-    }, 1000);
-
-    // Start STT
-    if (SpeechRecognition) {
-      speechRecognition = new SpeechRecognition();
-      speechRecognition.lang = LANG === 'ja' ? 'ja-JP' : LANG === 'en' ? 'en-US' : 'ko-KR';
-      speechRecognition.continuous = true;
-      speechRecognition.interimResults = true;
-
-      speechRecognition.onresult = (e) => {
-        let final = '';
-        let interim = '';
-        for (let i = 0; i < e.results.length; i++) {
-          if (e.results[i].isFinal) {
-            final += e.results[i][0].transcript;
-          } else {
-            interim += e.results[i][0].transcript;
-          }
-        }
-        currentSttText = final;
-        interimText = interim;
-        updateSttDisplay();
-      };
-
-      speechRecognition.onerror = (e) => {
-        console.log('STT error:', e.error);
-        // 'no-speech' is common, just ignore
-      };
-
-      speechRecognition.onend = () => {
-        // Restart if still recording (STT auto-stops sometimes)
-        if (isRecording && speechRecognition) {
-          try { speechRecognition.start(); } catch(e) {}
-        }
-      };
-
-      speechRecognition.start();
-    }
-
-  } catch (err) {
-    console.error('Mic error:', err);
+function startRecording() {
+  if (!mediaStream) {
     alert(t('micPermission'));
-    isRecording = false;
+    return;
   }
+
+  isRecording = true;
+  audioChunks = [];
+  currentSttText = '';
+  interimText = '';
+  recStartTime = Date.now();
+
+  // UI update
+  const btnCall = document.getElementById('btn-call');
+  btnCall.classList.add('recording');
+  btnCall.textContent = '⏹';
+  document.getElementById('call-hint').textContent = t('callHintRecording');
+  document.getElementById('recording-overlay').classList.add('active');
+  document.getElementById('stt-live').textContent = '';
+
+  // Vibrate start (no system sound — STT is already running)
+  if (navigator.vibrate) navigator.vibrate(100);
+
+  // Start MediaRecorder using the pre-acquired stream
+  mediaRecorder = new MediaRecorder(mediaStream, { mimeType: getSupportedMimeType() });
+  mediaRecorder.ondataavailable = (e) => {
+    if (e.data.size > 0) audioChunks.push(e.data);
+  };
+  mediaRecorder.start();
+
+  // Start recording timer
+  recTimerInterval = setInterval(() => {
+    const elapsed = Math.floor((Date.now() - recStartTime) / 1000);
+    const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+    const s = String(elapsed % 60).padStart(2, '0');
+    document.getElementById('rec-time').textContent = `${m}:${s}`;
+  }, 1000);
 }
 
 function stopRecording(shouldSave) {
   isRecording = false;
-
-  // Stop STT
-  if (speechRecognition) {
-    speechRecognition.onend = null;
-    try { speechRecognition.stop(); } catch(e) {}
-    speechRecognition = null;
-  }
 
   // Stop rec timer
   clearInterval(recTimerInterval);
@@ -959,12 +997,9 @@ function stopRecording(shouldSave) {
   // Vibrate end
   if (navigator.vibrate) navigator.vibrate([50, 50, 50]);
 
-  // Stop MediaRecorder and save
+  // Stop MediaRecorder and save (don't close the mic stream — reuse it)
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
     mediaRecorder.onstop = async () => {
-      // Stop all tracks
-      mediaRecorder.stream.getTracks().forEach(track => track.stop());
-
       if (shouldSave && currentWalk) {
         const finalText = (currentSttText + ' ' + interimText).trim();
         const audioBlob = new Blob(audioChunks, { type: getSupportedMimeType() });
@@ -976,26 +1011,39 @@ function stopRecording(shouldSave) {
           await saveAudio(audioKey, audioBlob);
         }
 
-        // Create thought
+        // Create thought — if STT failed, prompt user to edit
         const thought = {
           id: 'thought_' + Date.now(),
           time: formatTime(new Date()),
-          text: finalText || '...',
+          text: finalText || '',
           audioKey: audioKey,
           duration: recDuration
         };
 
         currentWalk.thoughts.push(thought);
         renderWalkThoughts();
-      } else {
-        // Cleanup: stop tracks only
-        mediaRecorder.stream.getTracks().forEach(track => track.stop());
+
+        // If STT produced no text, auto-open edit for this thought
+        if (!finalText) {
+          promptThoughtText(thought);
+        }
       }
 
       mediaRecorder = null;
       audioChunks = [];
     };
     mediaRecorder.stop();
+  }
+}
+
+// Prompt user to enter text when STT fails
+function promptThoughtText(thought) {
+  const text = prompt(t('enterThoughtHint') || '');
+  if (text && text.trim()) {
+    thought.text = text.trim();
+    renderWalkThoughts();
+  } else if (!thought.text) {
+    thought.text = '💭';
   }
 }
 
